@@ -20,7 +20,7 @@ CICD2-lab7/
 └── .gitignore
 ```
 
-## Lab Observations
+## Lab 8 Observations
 
 ### What is the difference between two consumers sharing one queue and two queues bound to a fanout exchange?
 
