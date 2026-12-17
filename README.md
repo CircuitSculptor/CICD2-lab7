@@ -1,4 +1,6 @@
-# CICD-2 Labs 7 and 8 — RabbitMQ
+# CICD-2 Lab
+
+> Lab 8 — RabbitMQ Fanout and Topic Routing
 
 ## Repository Structure
 
@@ -18,44 +20,35 @@ CICD2-lab7/
 └── .gitignore
 ```
 
-## Lab 8 — Fanout and topic routing
+## Lab Observations
 
-### Run the listener
+### What is the difference between two consumers sharing one queue and two queues bound to a fanout exchange?
 
-From the repository root, activate your Python environment, run `python -m pip install -r requirements.txt` and start RabbitMQ with `docker compose up -d`. Set this value in a local, untracked `.env` file.
+Two consumers on the same queue share the work. With fanout both `lab8.notify` and `lab8.analytics` received their own copy of orders 201 and 202.
 
-```dotenv
-RABBIT_URL=amqp://labuser:labpass@localhost:5672/
-```
+### What did the Ready counts show after publishing order 201 with both listeners stopped?
 
-Open [RabbitMQ Management](http://localhost:15672) or the private forwarded port 15672 in Codespaces. Sign in with `labuser` and `labpass`. On a fresh broker, create the durable exchanges, durable classic queues and bindings described below in Management.
+Ready went from 0 to 1 in both queues after publishing one message to `lab8.order_events`.
 
-Run each subscriber in a separate terminal. Stop listeners with Ctrl+C before measuring Ready counts.
+![Both fanout queues showing one Ready message](docs/fanout.png)
 
-```bash
-python app/event_listener.py lab8.notify
-python app/event_listener.py lab8.analytics
-```
+### What happened when the Analytics listener was stopped?
 
-**Why does one listener work for every queue?** The command-line argument selects the queue, defaulting to `lab8.notify`. RabbitMQ handles routing, and the listener prints the routing key and body, then acknowledges each successful delivery.
+Notification processed order 203 while Ready increased to 1 in Analytics. When Analytics restarted it processed order 203 and Ready went back to 0.
 
-### A. Fanout
+### Why use fanout for the OrderCreated event?
 
-Both `lab8.notify` and `lab8.analytics` were bound to the fanout exchange `lab8.order_events` with empty routing keys. Publishing `{"event":"OrderCreated","order_id":201}` with both listeners stopped raised Ready from 0 to 1 in each queue.
+Both services needed every order so there was no need to choose a routing key.
 
-![RabbitMQ Management shows one Ready message in both lab8.analytics and lab8.notify](docs/fanout.png)
+### What is the difference between `order.*` and `order.#`?
 
-**How does fanout differ from two workers sharing a queue?** Workers on one queue compete for each delivery. Fanout gives every bound queue its own copy, so both services received orders 201 and 202.
+`order.*` matches exactly one word after `order` while `order.#` matches zero or more. For example, `order.created.online` only matches `order.#`.
 
-**What happened when Analytics stopped?** Notification processed order 203 immediately while Analytics Ready rose from 0 to 1. Restarting Analytics delivered order 203 and returned Ready to 0.
+### What did the Ready counts show after publishing the six routing keys?
 
-**Why use fanout here?** Both services need every order event, so the publisher can broadcast without choosing a routing key.
+Before adding Audit, Ready showed 2 for `lab8.orders` and 3 for `lab8.payments`. The key `order.created.online` matched neither binding.
 
-### B. Topic routing
-
-I published `{"source":"Lab8"}` six times to the topic exchange `lab8.topic_events`, changing only the routing key. With listeners stopped and before adding Audit, the predictions matched the deliveries.
-
-| Routing key | `lab8.orders` (`order.*`) | `lab8.payments` (`payment.#`) |
+| Routing key | `order.*` | `payment.#` |
 | --- | --- | --- |
 | `order.created` | Yes | No |
 | `order.cancelled` | Yes | No |
@@ -63,33 +56,34 @@ I published `{"source":"Lab8"}` six times to the topic exchange `lab8.topic_even
 | `payment.failed.card` | No | Yes |
 | `order.created.online` | No | No |
 | `payment` | No | Yes |
-| **Ready** | **2** | **3** |
 
-**How do `order.*` and `order.#` differ?** The star matches exactly one word after `order`, while the hash matches zero or more. Only `order.#` matches `order.created.online`.
+### Why did `event_listener.py` work for different queues without changing the code?
 
-### C. Audit subscriber
+The queue name was passed as a command-line argument and RabbitMQ used the bindings to route each message. The listener printed the routing key and message body for whichever queue it was listening to.
 
-After draining Orders and Payments, I bound `lab8.audit` to both `order.#` and `payment.#`. The screenshot shows all four bindings.
+### Why did `lab8.audit` receive messages that `lab8.orders` missed?
 
-![RabbitMQ Management shows both Audit patterns and the Orders and Payments bindings on lab8.topic_events](docs/topic-bindings.png)
+Audit was bound to `lab8.topic_events` using both `order.#` and `payment.#`. Ready reached 3 for Audit because it received `order.updated`, `payment.failed.card` and `order.created.online` while Orders only received `order.updated`.
 
-Publishing `order.updated`, `payment.failed.card` and `order.created.online` gave Audit **3 Ready**, Orders **1** and Payments **1**. Running `python app/event_listener.py lab8.audit` printed all three keys and left the other two queues' copies available.
+![Topic bindings for Audit, Orders and Payments](docs/topic-bindings.png)
 
-**Can two matching bindings duplicate a message in the same queue?** RabbitMQ routes a single publication to that queue once, even if both `order.*` and `order.#` match.
+### What happens when two bindings match the same message for one queue?
 
-**What if the binding is created later?** The exchange only routes to matching destinations at publish time. Audit received no earlier events when its bindings were added.
+RabbitMQ puts one copy in the queue even if both `order.*` and `order.#` match.
 
-### Dead lettering
+### What happens to messages published before a queue is bound?
 
-**What is a poison message?** A poison message repeatedly fails processing, for example when a consumer expects JSON and receives malformed input. Immediate retries can repeat the same failure indefinitely.
+The queue only receives matching messages published after the binding is added. Audit received none of the earlier messages.
 
-**Why configure a dead-letter route?** The application can reject a failed delivery with `requeue=false`. To retain it for inspection, the source queue needs a dead-letter exchange with a binding that routes the message to a destination queue.
+### What is a poison message and why does dead lettering need a configured route?
 
-**Optional expiry test.** I set `x-message-ttl` to `5000` ms and `x-dead-letter-exchange` to `lab8.dlx` on `lab8.expiring`. With consumers stopped, a message published through the default exchange expired and reached `lab8.dead` through the fanout binding, raising Ready from 0 to 1. Expiry depends on time in the queue. The consumer must identify malformed input and decide whether to reject it.
+A poison message keeps failing when a consumer tries to process it. If the consumer rejects it without requeuing, RabbitMQ needs a dead-letter exchange bound to a queue to keep the message for inspection.
 
-When finished, stop the listeners with Ctrl+C and run `docker compose stop`. Use `docker compose up -d` to restart RabbitMQ.
+### What happened when the message expired after 5 seconds?
 
-## Lab 7 — Using message queues with RabbitMQ
+The message expired in `lab8.expiring` and went through `lab8.dlx` to `lab8.dead` where Ready increased to 1. The message expired because of its time limit, while malformed data would need to be detected and rejected by the consumer.
+
+## Lab 7 Observations
 
 ### What is the difference between a producer, a queue and a consumer?
 
